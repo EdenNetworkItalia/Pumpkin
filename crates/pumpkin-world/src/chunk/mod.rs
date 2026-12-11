@@ -174,6 +174,8 @@ pub struct ChunkEntityData {
     /// Whether the live entity list is authoritative. Activation consumes `data`, and
     /// unloading restores the saved records and clears this flag.
     pub live: AtomicBool,
+    /// Set under `data` when the chunk leaves the cache, so an activation leaves its records.
+    pub evicted: AtomicBool,
 
     pub dirty: AtomicBool,
 }

@@ -62,7 +62,10 @@ impl<'a, T: std::hash::Hash + Eq> ChunkTickScheduler<&'a T> {
         });
 
         if inner.queued_ticks.insert((tick.position, tick.value)) {
-            let index = (offset + tick.delay as usize) % MAX_TICK_DELAY;
+            // The next step takes slot `offset`. Vanilla `LevelAccessor.createTick` triggers at
+            // `gameTime + delay` and the game time advances before the ticks run, so delay 1
+            // runs on the next step, and so does delay 0.
+            let index = (offset + usize::from(tick.delay.max(1)) - 1) % MAX_TICK_DELAY;
 
             inner.tick_queue[index].push(OrderedTick {
                 priority: tick.priority,
@@ -133,10 +136,10 @@ impl<'a, T: std::hash::Hash + Eq> ChunkTickScheduler<&'a T> {
 
         let mut res = Vec::new();
 
-        for i in 0..MAX_TICK_DELAY {
-            let index = (offset + i) % MAX_TICK_DELAY;
+        for delay in 1..=u8::MAX {
+            let index = (offset + usize::from(delay) - 1) % MAX_TICK_DELAY;
             res.extend(inner.tick_queue[index].iter().map(|x| ScheduledTick {
-                delay: i as u8,
+                delay,
                 priority: x.priority,
                 position: x.position,
                 value: x.value,
@@ -181,5 +184,68 @@ impl<T> Default for ChunkTickScheduler<T> {
             inner: Mutex::new(None),
             offset: AtomicUsize::new(0),
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use pumpkin_data::Block;
+    use pumpkin_util::math::position::BlockPos;
+
+    use super::ChunkTickScheduler;
+    use crate::tick::{MAX_TICK_DELAY, ScheduledTick, TickPriority};
+
+    fn lamp_tick(delay: u8) -> ScheduledTick<&'static Block> {
+        ScheduledTick {
+            delay,
+            priority: TickPriority::Normal,
+            position: BlockPos::new(0, 0, 0),
+            value: &Block::REDSTONE_LAMP,
+        }
+    }
+
+    /// The number of the step that runs the tick, counting from the next step.
+    fn steps_until_run(scheduler: &ChunkTickScheduler<&'static Block>) -> Option<usize> {
+        (1..=MAX_TICK_DELAY).find(|_| !scheduler.step_tick().is_empty())
+    }
+
+    /// Vanilla `LevelAccessor.createTick` triggers at `gameTime + delay`, and `ServerLevel.tick`
+    /// advances the game time before it runs the ticks due at it. So a tick runs `delay` steps
+    /// later, both when it is scheduled between two steps and when a tick of this step schedules
+    /// it. A delay of 0 runs on the next step.
+    #[test]
+    fn a_tick_runs_after_its_delay_in_game_ticks() {
+        for (delay, expected) in [(0, 1), (1, 1), (2, 2), (5, 5), (u8::MAX, 255)] {
+            let between_steps = ChunkTickScheduler::default();
+            between_steps.schedule_tick(&lamp_tick(delay), 0);
+            assert_eq!(
+                steps_until_run(&between_steps),
+                Some(expected),
+                "delay {delay}"
+            );
+
+            let in_a_step = ChunkTickScheduler::default();
+            in_a_step.step_tick();
+            in_a_step.schedule_tick(&lamp_tick(delay), 0);
+            assert_eq!(steps_until_run(&in_a_step), Some(expected), "delay {delay}");
+        }
+    }
+
+    /// Vanilla `ScheduledTick.toSavedTick` saves `triggerTick - gameTime`, so a saved and loaded
+    /// tick runs at the same game time as one that stayed loaded.
+    #[test]
+    fn a_saved_tick_keeps_its_remaining_delay() {
+        let scheduler = ChunkTickScheduler::default();
+        scheduler.schedule_tick(&lamp_tick(5), 0);
+        scheduler.step_tick();
+        scheduler.step_tick();
+
+        let saved = scheduler.to_vec();
+        let delays: Vec<_> = saved.iter().map(|tick| tick.delay).collect();
+        assert_eq!(delays, [3]);
+
+        let loaded: ChunkTickScheduler<_> = saved.into_iter().collect();
+        assert_eq!(steps_until_run(&loaded), Some(3));
+        assert_eq!(steps_until_run(&scheduler), Some(3));
     }
 }
